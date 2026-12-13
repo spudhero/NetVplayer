@@ -235,7 +235,8 @@ public actor MediaLibraryScanner {
                                 }
                                 try await index.markScanned(reference: reference, runID: runID)
                             } else {
-                                let filename = MediaFilenameParser.parse(path: entry.path, libraryKind: library.kind)
+                                let filename = MediaFilenameParser.parse(path: entry.path, libraryKind: library.kind,
+                                      numberedEpisodes: context.numberedEpisodes, rootTitle: library.name, libraryRoot: library.path)
                                 var local = MediaMetadata()
                                 let stem = (entry.name as NSString).deletingPathExtension
                                 if let nfo = entryByName[(stem + ".nfo").lowercased()] ?? entryByName["movie.nfo"] {
@@ -258,12 +259,10 @@ public actor MediaLibraryScanner {
                                     local.fanart = try? await MediaArtworkCache.shared.cache(entry: fanart,
                                         reference: FileResourceReference(serviceID: library.serviceID, libraryID: library.id, path: fanart.path), client: client)
                                 }
-                                let grouping = local.fillingMissing(from: filename)
-                                let title = grouping.kind == .television ? grouping.showTitle ?? filename.showTitle ?? grouping.title ?? entry.name : grouping.title ?? entry.name
-                                let groupKey = (grouping.kind ?? .movies).rawValue + ":" + MediaFilenameParser.normalizedTitle(title) + ":\(grouping.year ?? 0)"
-                                var record = MediaRecord(reference: reference, entry: entry, groupKey: groupKey,
+                                var record = MediaRecord(reference: reference, entry: entry, groupKey: "",
                                     filenameMetadata: filename, localMetadata: local, onlineMetadata: existing?.onlineMetadata ?? .init(),
-                                    correction: existing?.correction, metadataSource: library.metadataSource, sidecarVersion: fingerprint)
+                                    correction: existing?.correction, metadataSource: library.metadataSource, sidecarVersion: fingerprint,
+                                    numberedSeriesFolder: filename.kind == .television ? context.numberedSeriesFolder : nil)
                                 if let correction = corrections[reference] { record.correction = correction }
                                 try Task.checkCancellation()
                                 try ensureCurrent()
@@ -345,7 +344,8 @@ public actor MediaLibraryScanner {
     }
     private func directoryContext(entries input: [FileEntry], path: String, library: MediaLibraryConfiguration,
                                   inherited: MediaMetadata, parentFingerprint: String, client: any FileServiceClient) async throws
-        -> (entries: [FileEntry], show: MediaMetadata, fingerprint: String, discRoot: Bool, byName: [String: FileEntry]) {
+        -> (entries: [FileEntry], show: MediaMetadata, fingerprint: String, discRoot: Bool, byName: [String: FileEntry],
+            numberedEpisodes: Bool, numberedSeriesFolder: String?) {
         var entries = input
         let bdmv = entries.first(where: DiscMediaPolicy.isBDMV)
         let discRoot = bdmv != nil || ((path as NSString).lastPathComponent.caseInsensitiveCompare("BDMV") == .orderedSame
@@ -356,10 +356,6 @@ public actor MediaLibraryScanner {
                                  isDirectory: true, modifiedAt: bdmv?.modifiedAt, version: bdmv?.version))
         }
         let sidecars = entries.filter { !FileServiceRuntime.isVideo($0) && !$0.isDirectory }
-        let material = "nfo-details-v4-disc|" + library.kind.rawValue + "|" + parentFingerprint + "|" + sidecars.map {
-            $0.name + ":\($0.size):\($0.modifiedAt?.timeIntervalSince1970 ?? 0):" + ($0.version ?? "")
-        }.sorted().joined(separator: "|")
-        let fingerprint = Self.digest(Data(material.utf8))
         let byName = Dictionary(entries.map { ($0.name.lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
         var show = inherited
         if let tvshow = byName["tvshow.nfo"], var metadata = try? await readNFO(tvshow, client: client) {
@@ -371,7 +367,24 @@ public actor MediaLibraryScanner {
                 reference: FileResourceReference(serviceID: library.serviceID, libraryID: library.id, path: poster.path), client: client) {
             show.poster = cached
         }
-        return (entries, show, fingerprint, discRoot, byName)
+        let videos = discRoot ? [] : entries.filter { !$0.isDirectory && FileServiceRuntime.isVideo($0) }
+        let numbers = Set(videos.compactMap { MediaFilenameParser.episodeNumber(in: $0.name) })
+        let series = MediaFilenameParser.seriesFolder(containing: path, libraryRoot: library.path)
+        let numberedEpisodes = !numbers.isEmpty && (
+            library.kind == .television || show.kind == .television || series.season != nil ||
+            (library.kind == .mixed && series.path != library.path && (numbers.count > 1 || videos.contains {
+                MediaFilenameParser.parse(path: $0.path, libraryKind: .mixed, libraryRoot: library.path).episode != nil
+            }))
+        )
+        // Transfer copies of the same named show can have different share IDs.
+        let numberedSeriesFolder = numberedEpisodes && MediaFilenameParser.transferredCollectionTitle(at: series.path) == nil
+            ? series.path : nil
+        let rootTitle = numberedSeriesFolder == "/" ? library.name : ""
+        let material = "nfo-details-v6-directory-titles|\(library.kind.rawValue)|\(parentFingerprint)|\(numberedEpisodes)|\(rootTitle)|" + sidecars.map {
+            $0.name + ":\($0.size):\($0.modifiedAt?.timeIntervalSince1970 ?? 0):" + ($0.version ?? "")
+        }.sorted().joined(separator: "|")
+        let fingerprint = Self.digest(Data(material.utf8))
+        return (entries, show, fingerprint, discRoot, byName, numberedEpisodes, numberedSeriesFolder)
     }
     private func readNFO(_ entry: FileEntry, client: any FileServiceClient) async throws -> MediaMetadata {
         guard entry.size > 0, entry.size <= NFOMetadataParser.maximumBytes else { throw FileServiceError.protocolFailure("NFO 超过读取上限或为空") }

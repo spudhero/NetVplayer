@@ -104,6 +104,7 @@ public struct MediaRecord: Codable, Identifiable, Equatable, Sendable {
     public var metadataError: String?
     public var metadataSource: MetadataSource?
     public var sidecarVersion: String?
+    public var numberedSeriesFolder: String?
     public var id: String { reference.locator }
     public var metadata: MediaMetadata {
         (correction?.fields ?? .init()).fillingMissing(from: localMetadata)
@@ -113,7 +114,21 @@ public struct MediaRecord: Codable, Identifiable, Equatable, Sendable {
         let value = metadata
         let title = value.kind == .television ? value.showTitle ?? value.title ?? entry.name : value.title ?? entry.name
         let kind = (value.kind ?? .movies).rawValue
-        if let id = value.tmdbID, !id.isEmpty,
+        let explicitIdentity = (correction?.fields ?? .init()).fillingMissing(from: localMetadata)
+        if let id = explicitIdentity.tmdbID, !id.isEmpty {
+            groupKey = kind + ":tmdb:" + id
+        } else if let id = explicitIdentity.doubanID, !id.isEmpty {
+            groupKey = kind + ":douban:" + id
+        } else if value.kind == .television, let folder = numberedSeriesFolder,
+                  correction?.fields.title == nil, correction?.fields.showTitle == nil {
+            groupKey = kind + ":folder:" + folder
+        } else if filenameMetadata.kind != .television, filenameMetadata.year == nil, !entry.isDirectory,
+                  let filenameTitle = filenameMetadata.title, filenameTitle.range(of: "^[0-9]{1,3}$", options: .regularExpression) != nil,
+                  explicitIdentity.title == nil, explicitIdentity.showTitle == nil {
+            // Older scans may have indexed an ambiguous numeric name as a movie.
+            let folder = FileServicePath.parent(reference.path)
+            groupKey = kind + ":number:" + folder + (folder == "/" ? "" : "/") + filenameTitle
+        } else if let id = value.tmdbID, !id.isEmpty,
            candidates.isEmpty || correction?.fields.tmdbID != nil || localMetadata.tmdbID != nil {
             groupKey = kind + ":tmdb:" + id
         } else if let id = value.doubanID, !id.isEmpty,
@@ -127,11 +142,19 @@ public struct MediaRecord: Codable, Identifiable, Equatable, Sendable {
     public init(reference: FileResourceReference, entry: FileEntry, groupKey: String, filenameMetadata: MediaMetadata,
                 localMetadata: MediaMetadata = .init(), onlineMetadata: MediaMetadata = .init(),
                 correction: MediaManualCorrection? = nil, candidates: [MetadataCandidate] = [], metadataError: String? = nil,
-                metadataSource: MetadataSource? = nil, sidecarVersion: String? = nil) {
+                metadataSource: MetadataSource? = nil, sidecarVersion: String? = nil, numberedSeriesFolder: String? = nil) {
         self.reference = reference; self.entry = entry; self.groupKey = groupKey; self.filenameMetadata = filenameMetadata
         self.localMetadata = localMetadata; self.onlineMetadata = onlineMetadata; self.correction = correction
         self.candidates = candidates; self.metadataError = metadataError; self.metadataSource = metadataSource
         self.sidecarVersion = sidecarVersion
+        self.numberedSeriesFolder = numberedSeriesFolder
+    }
+
+    public func filenameMatchChanged(from previous: Self) -> Bool {
+        let current = filenameMetadata, old = previous.filenameMetadata
+        return current.kind != old.kind || current.title != old.title || current.originalTitle != old.originalTitle
+            || current.showTitle != old.showTitle || current.year != old.year
+            || current.season != old.season || current.episode != old.episode
     }
 }
 

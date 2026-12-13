@@ -23,32 +23,37 @@ public enum MediaFilenameParser {
         return regex.stringByReplacingMatches(in: value, range: NSRange(value.startIndex..., in: value), withTemplate: replacement)
     }
 
-    public static func parse(path: String, libraryKind: MediaLibraryKind) -> MediaMetadata {
+    public static func parse(path: String, libraryKind: MediaLibraryKind, numberedEpisodes: Bool = false,
+                             rootTitle: String? = nil, libraryRoot: String = "/") -> MediaMetadata {
         let file = (path as NSString).lastPathComponent
         let rawStem = (file as NSString).deletingPathExtension
-        var stem = cleanTechnicalSuffix(rawStem)
-        var folder = FileServicePath.parent(path)
-        let parent = (folder as NSString).lastPathComponent
-        let folderSeason = captures("(?i)^(?:season[ ._-]*|s|第)(\\d{1,2})(?:季)?$", parent)?.values[0].flatMap(Int.init)
-        if folderSeason != nil { folder = FileServicePath.parent(folder) }
+        let sourceStem = withoutTransferSuffix(rawStem)
+        var stem = cleanTechnicalSuffix(sourceStem)
+        let folder = seriesFolder(containing: FileServicePath.parent(path), libraryRoot: libraryRoot)
+        let transferredTitle = transferredCollectionTitle(at: folder.path)
+        let folderName = transferredTitle ?? (folder.path == "/" ? rootTitle ?? "" : (folder.path as NSString).lastPathComponent)
+        let folderIdentity = titleAndYear(removingReleasePrefix(folderName))
+        let usableFolder = folderIdentity.title.range(of: "\\p{L}", options: .regularExpression) != nil
+            && !genericFolderNames.contains(normalizedTitle(folderIdentity.title))
         var season: Int?, number: Int?
         let fullEpisode = captures("(?i)(?:S(\\d{1,2})[ ._-]*E(\\d{1,3})(?!\\d)|(\\d{1,2})x(\\d{1,3})(?!\\d)|第(\\d{1,2})季[ ._-]*第(\\d{1,3})集)", stem)
         if let episode = fullEpisode {
             season = episode.values[0].flatMap(Int.init) ?? episode.values[2].flatMap(Int.init) ?? episode.values[4].flatMap(Int.init)
             number = episode.values[1].flatMap(Int.init) ?? episode.values[3].flatMap(Int.init) ?? episode.values[5].flatMap(Int.init)
             stem = String(stem.prefix(episode.offset))
-        } else if libraryKind == .television || folderSeason != nil {
+        } else if libraryKind == .television || folder.season != nil || numberedEpisodes
+                    || (libraryKind == .mixed && transferredTitle != nil && usableFolder && !isBareZero(stem)) {
             // Incomplete episode markers need TV context: movie sequels are not episodes.
             let shortEpisode = captures("(?i)(?:^|[ ._-])E(\\d{1,3})$", stem)
                 ?? captures("[ ._]+-[ ._]*(\\d{1,3})$", stem)
-                ?? (folderSeason != nil ? captures("^(\\d{1,3})$", stem) : nil)
+                ?? numberedEpisode(in: stem)
             if let episode = shortEpisode {
                 number = episode.values[0].flatMap(Int.init)
                 stem = String(stem.prefix(episode.offset))
             }
         }
         let television = fullEpisode != nil || number != nil || libraryKind == .television
-        if television { season = season ?? folderSeason ?? 1 }
+        if television { season = season ?? folder.season ?? 1 }
         stem = removingReleasePrefix(stem)
         // Preserve the localized title (including punctuation) while parsing the original title.
         let bilingual = captures("^\\[([^\\]]+)\\][ ._]*(.+)$", stem)
@@ -59,12 +64,22 @@ public enum MediaFilenameParser {
            original.range(of: "[A-Za-z]", options: .regularExpression) != nil {
             localizedTitle = localized; stem = original
         }
-        let parsed = titleAndYear(stem)
+        var parsed = titleAndYear(stem)
+        let yearOnly = captures("^((?:19|20)[0-9]{2})$", parsed.title)?.values[0].flatMap(Int.init)
+        let techOnly = captures(qualityFolderPattern, parsed.title) != nil
+        if localizedTitle == nil, usableFolder,
+           (television && (parsed.title.isEmpty || yearOnly != nil))
+            || (transferredTitle != nil && (yearOnly != nil || techOnly || isBareZero(parsed.title))) {
+            // A transfer collection can describe several editions of a show. Its named year is the
+            // shared identity; a year in just one episode filename would split those editions.
+            parsed = (folderIdentity.title, folderIdentity.year ?? (television && transferredTitle != nil ? nil : yearOnly))
+        } else if !television, parsed.year == nil, parsed.title == folderIdentity.title {
+            parsed.year = folderIdentity.year
+        }
         stem = parsed.title
         let originalTitle = localizedTitle == nil || stem.isEmpty ? nil : stem
         if let localizedTitle { stem = localizedTitle }
-        if television && stem.isEmpty { stem = titleAndYear((folder as NSString).lastPathComponent).title }
-        if stem.isEmpty { stem = rawStem }
+        if stem.isEmpty { stem = sourceStem }
         if television {
             let base = MediaLibraryIdentity.showTitle(stem)
             if !base.isEmpty { stem = base }
@@ -72,8 +87,70 @@ public enum MediaFilenameParser {
         return .init(title: stem, originalTitle: originalTitle, year: parsed.year, kind: television ? .television : .movies,
                      showTitle: television ? stem : nil, season: season, episode: number)
     }
+
+    static func episodeNumber(in filename: String) -> Int? {
+        let stem = withoutTransferSuffix((filename as NSString).deletingPathExtension)
+        return numberedEpisode(in: cleanTechnicalSuffix(stem))?.values[0].flatMap(Int.init)
+    }
+
+    private static func numberedEpisode(in stem: String) -> (values: [String?], offset: Int)? {
+        captures("(?i)^\\s*(?:E|第\\s*)?([0-9]{1,3})(?:\\s*[集话話])?(?:\\s*\\([0-9]+\\))?\\s*$", stem)
+    }
+
+    private static func isBareZero(_ stem: String) -> Bool {
+        captures("^0{1,3}$", stem.trimmingCharacters(in: .whitespaces)) != nil
+    }
+
+    static func seriesFolder(containing directory: String, libraryRoot: String = "/") -> (path: String, season: Int?) {
+        var folder = directory
+        var season: Int?
+        while folder != "/" {
+            let name = (folder as NSString).lastPathComponent
+            if let number = captures("(?i)^(?:season[ ._-]*|s|第\\s*)([0-9]{1,2})(?:\\s*季)?$", name)?.values[0].flatMap(Int.init) {
+                season = season ?? number
+            } else if captures(qualityFolderPattern, name) == nil {
+                break
+            }
+            if folder == libraryRoot { break }
+            folder = FileServicePath.parent(folder)
+        }
+        return (folder, season)
+    }
+
+    private static let resolutionPattern = "(?:[248]k|uhd|4320p|2160p|1440p|1080[pi]|720p|576[pi]|480[pi]|360p)"
+    private static let qualityFolderPattern = "(?i)^\(resolutionPattern)(?:[ ._-]*(?:hdr(?:10\\+?|[ ._-]*vivid)?|dv|sdr|dolby[ ._-]*vision|[0-9]+fps))*$"
+    private static let genericFolderNames: Set<String> = [
+        "netvplayer", "null", "video", "videos", "movies", "tv", "tvshows", "shows", "series", "downloads",
+        "电影", "剧集", "电视剧", "电视", "动漫", "视频", "下载", "分享"
+    ]
+
+    private static func withoutTransferSuffix(_ stem: String) -> String {
+        replacing("(?i)__nv_[a-f0-9]{10}$", in: stem)
+    }
+
+    static func transferredCollectionTitle(at path: String) -> String? {
+        guard (FileServicePath.parent(path) as NSString).lastPathComponent.caseInsensitiveCompare("NetVplayer") == .orderedSame else { return nil }
+        let name = (path as NSString).lastPathComponent
+        guard let collection = captures("^(.+)__[A-Za-z0-9_-]{8}$", name)?.values[0] else { return nil }
+        let withoutCredit = replacing("(?i)\\s+-\\s+[\\p{L}\\p{N}]{1,20}(?:哥哥|资源|分享|发布|整理)$", in: collection)
+        return replacing("(?i)\\s*[（(](?:臻彩|真彩|国内流媒体版|HDR(?:[ ._-]*Vivid)?|杜比视界|\(resolutionPattern))[）)]$", in: withoutCredit)
+    }
+
+    private static func resolutionLabel(in name: String) -> String? {
+        captures("(?i)(?<![a-z0-9])(\(resolutionPattern))(?![a-z0-9])", name)?.values[0]?.lowercased()
+    }
+
+    public static func resolutionLabel(for path: String) -> String? {
+        let name = (path as NSString).lastPathComponent
+        let stem = withoutTransferSuffix((name as NSString).deletingPathExtension)
+        let parent = (FileServicePath.parent(path) as NSString).lastPathComponent
+        let tag = resolutionLabel(in: stem) ?? (captures(qualityFolderPattern, parent) != nil ? resolutionLabel(in: parent) : nil)
+        guard let tag else { return nil }
+        return tag.hasSuffix("k") || tag == "uhd" ? tag.uppercased() : tag
+    }
+
     private static func cleanTechnicalSuffix(_ value: String) -> String {
-        replacing("(?i)[ ._-](?:2160p|1080[pi]|720p|480p|bluray|blu[ ._-]?ray|web[ ._-]?(?:dl|rip)|hdtv|bdrip|brrip|remux|h264|h265|x264|x265|hevc|hdr10\\+?|hdr|dv|chs|cht)(?=$|[ ._\\-\\[\\]()]).*$", in: value)
+        replacing("(?i)[ ._\\-\\[(]+(?:\(resolutionPattern)|bluray|blu[ ._-]?ray|web[ ._-]?(?:dl|rip)|hdtv|bdrip|brrip|remux|h264|h265|x264|x265|hevc|hdr10\\+?|hdr|dv|chs|cht)(?=$|[ ._\\-\\[\\]()\\p{Han}]|hdr|dv|hq|[0-9]+fps).*$", in: value)
     }
     private static func removingReleasePrefix(_ value: String) -> String {
         var value = value

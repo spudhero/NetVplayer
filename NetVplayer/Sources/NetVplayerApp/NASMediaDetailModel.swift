@@ -1,7 +1,9 @@
 import Foundation
 import Combine
+import AVFoundation
 import Models
 import Storage
+import FileServiceEngine
 import MediaLibraryEngine
 
 /// Owns only NAS detail data. Playback and history remain owned by AppState.
@@ -78,12 +80,45 @@ enum NASMediaDetailPresentation {
         return metadata.title ?? fallback
     }
 
-    static func fileSummary(_ record: MediaRecord?) -> String {
+    static func fileSummary(_ record: MediaRecord?, dimensions: String? = nil) -> String {
         guard let record else { return "" }
         var values: [String] = []
         let container = (record.entry.name as NSString).pathExtension.uppercased()
         if !container.isEmpty { values.append(container) }
+        if let resolution = dimensions ?? MediaFilenameParser.resolutionLabel(for: record.entry.path) { values.append(resolution) }
         if record.entry.size > 0 { values.append(ByteCountFormatter.string(fromByteCount: record.entry.size, countStyle: .file)) }
         return values.joined(separator: " · ")
+    }
+
+    static func probeDimensions(of record: MediaRecord, runtime: FileServiceRuntime = .shared) async -> String? {
+        guard ["mp4", "mov", "m4v"].contains((record.entry.name as NSString).pathExtension.lowercased()) else { return nil }
+        let leaseID = UUID()
+        guard let resource = try? await runtime.resolvePlayback(record.reference, leaseID: leaseID) else { return nil }
+        let dimensions = Task.isCancelled ? nil : await videoDimensions(at: resource.url)
+        await runtime.releasePlayback(leaseID: leaseID)
+        return dimensions
+    }
+
+    static func videoDimensions(at url: URL) async -> String? {
+        await withTaskGroup(of: String?.self) { group in
+            group.addTask {
+                let asset = AVURLAsset(url: url)
+                return await withTaskCancellationHandler {
+                    guard let track = try? await asset.loadTracks(withMediaType: .video).first,
+                          let size = try? await track.load(.naturalSize),
+                          (1...100_000).contains(size.width), (1...100_000).contains(size.height) else { return nil }
+                    return "\(Int(size.width.rounded())) × \(Int(size.height.rounded()))"
+                } onCancel: {
+                    asset.cancelLoading()
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(6))
+                return nil
+            }
+            let dimensions = await group.next() ?? nil
+            group.cancelAll()
+            return dimensions
+        }
     }
 }

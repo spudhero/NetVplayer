@@ -72,6 +72,8 @@
 
 “自动选择”优先使用视频旁的本地资料，再尝试可用的 TMDB 和豆瓣；只用本地资料也能整理与播放。正式包提供项目 TMDB 凭据，普通用户无需填写令牌。元数据服务仅补充影片资料，不提供视频内容。
 
+直连网盘和 SMB、WebDAV、AList、OpenList 等文件媒体库共用片名与季集识别规则。华为家庭存储可通过 SMB 接入。建议每部剧放在独立文件夹中。剧集库、季目录和有分集依据的混合目录可以从 `01.mp4`、`33.mp4` 等文件名提取集号，再用文件夹名称匹配剧名和海报。像 `2026.S01E01.mp4` 这样只有年份和季集的文件也可使用目录剧名。NetVplayer 转存时添加的编号会在识别时忽略。升级后，可在媒体库菜单中选择“重新扫描媒体库”，更新旧分组和资料。同集的多个文件可在“文件与版本”中查看和播放。文件名或清晰度目录包含 `1080p`、`2160p` 等标签时会显示标签。展开 MP4、MOV 或 M4V 的“文件信息”可尝试读取实际画面尺寸。
+
 ### 播放、音画与字幕
 
 播放器底部集中提供选集、前后跳转、片头片尾、字幕、音轨、比例、倍速、音量、设置、小窗和全屏。章节信息取决于媒体；历史记录保存续播位置。
@@ -191,6 +193,8 @@ The screenshots above are real captures from installed 2.0.6. Private source val
 File services expose folders for the app to browse and organize. Media servers supply their own catalogs and metadata. Personal folder support currently covers the five services listed above; a separate account-login entry does not imply personal-folder support.
 
 Poster libraries support movie, TV and mixed folders. Set metadata defaults under NAS / Local, or edit an existing library separately. Auto mode prioritizes local metadata, then available TMDB and Douban results. Official builds supply the TMDB application credential. Metadata services supply information rather than video.
+
+Direct cloud folders and file libraries on SMB, WebDAV, AList and OpenList use the same title and episode rules. Connect Huawei Home Storage over SMB. Use a separate folder for each TV series. NetVplayer recognizes episode files such as `33.mp4` in TV libraries, season folders and mixed folders with episode evidence. For filenames such as `2026.S01E01.mp4`, it reads the season and episode from the filename and uses the folder name to look up the series title and poster. Identification ignores suffixes added by NetVplayer transfers. Rescan an existing library after upgrading to refresh its groups and metadata. Files & Versions lists the files for the selected episode, shows quality labels from filenames or folders, and can read video dimensions when you expand MP4, MOV or M4V file details.
 
 ### Browse, search and watch
 

@@ -22,6 +22,12 @@ struct NASMediaDetailTests {
                                  groupKey: "movie", filenameMetadata: .init(title: "影片"))
         let summary = NASMediaDetailPresentation.fileSummary(record)
         #expect(summary.contains("MKV") && !summary.contains("4K") && !summary.contains("HDR"))
+        var tagged = record
+        tagged.entry.path = "/甲剧/2160p/33.mp4"
+        tagged.entry.name = "33.mp4"
+        #expect(NASMediaDetailPresentation.fileSummary(tagged).contains("2160p"))
+        let measured = NASMediaDetailPresentation.fileSummary(tagged, dimensions: "1920 × 1080")
+        #expect(measured.contains("1920 × 1080") && !measured.contains("2160p"))
         #expect(NASMediaDetailPresentation.fileSummary(nil).isEmpty)
         #expect(NASMediaDetailPresentation.title(metadata: .init(title: "单集名", kind: .television, showTitle: "剧名"), fallback: "文件名") == "剧名")
     }

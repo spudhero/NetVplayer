@@ -173,10 +173,36 @@ struct MediaLibraryBrowseTests {
         #expect(sqlite3_step(receipt) == SQLITE_ROW)
         #expect(String(cString: sqlite3_column_text(receipt, 0)) == scan.uuidString)
         #expect(sqlite3_column_int(receipt, 1) == 0)
-        #expect(String(cString: sqlite3_column_text(receipt, 2)) == "3")
+        #expect(String(cString: sqlite3_column_text(receipt, 2)) == "5")
         try await reopened.applyCorrection(.init(reference: first.reference, fields: .init(directors: ["高畑勋"])))
         #expect(try await reopened.representatives(libraryID: library, filter: .init(director: key)).isEmpty)
         #expect(try await reopened.facets(libraryID: library).directors == [.init(id: MediaLibraryIdentity.directorKey("高畑勋"), name: "高畑勋", count: 1)])
+    }
+
+    @Test func previousBrowseSchemaBackfillsPosterFromAnotherVersion() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("index.sqlite")
+        let index = MediaIndex(url: url), service = UUID(), library = UUID(), scan = UUID()
+        let first = try record("01.mkv", metadata: .init(title: "Show", kind: .television), service: service, library: library)
+        var illustrated = try record("02.mkv", metadata: first.filenameMetadata, service: service, library: library)
+        illustrated.onlineMetadata.poster = "https://example.org/poster.jpg"
+        try await index.upsert(first, scanID: scan)
+        try await index.upsert(illustrated, scanID: scan)
+        var legacyDB: OpaquePointer?
+        try #require(sqlite3_open(url.path, &legacyDB) == SQLITE_OK)
+        try #require(sqlite3_exec(legacyDB, """
+            ALTER TABLE media_browse DROP COLUMN has_poster;
+            INSERT OR REPLACE INTO media_index_meta VALUES('browse_version','4');
+            """, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(legacyDB)
+
+        let reopened = MediaIndex(url: url)
+        try await reopened.upsert(first, scanID: scan)
+        let representative = try #require(try await reopened.representatives(libraryID: library).first)
+        #expect(representative.id == illustrated.id)
+        #expect(representative.metadata.poster == illustrated.onlineMetadata.poster)
+        #expect(try await reopened.group(for: representative).count == 2)
     }
 
     @Test func bilingualActorAliasesJoinOnlyAnUnambiguousPersonID() async throws {

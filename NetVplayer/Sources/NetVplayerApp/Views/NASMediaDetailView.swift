@@ -75,6 +75,8 @@ struct NASMediaDetailContent: View {
     var serverDetail: MediaServerDetail?
     @State private var expandedOverview = false
     @State private var expandedFiles = Set<String>()
+    @State private var inspectedFileID: String?
+    @State private var probedDimensions: [String: (entry: FileEntry, text: String)] = [:]
     @State private var selectedEpisodeURL: String?
     @State private var explicitServerSourceID: String?
     @State private var expandedSeasons = Set<String>()
@@ -86,6 +88,11 @@ struct NASMediaDetailContent: View {
     private var history: History? { appState.currentDetailHistory() }
     private var primaryEpisode: Episode? {
         NASMediaDetailPresentation.primaryEpisode(episodes: episodes, history: history, selectedURL: selectedEpisodeURL)
+    }
+    private var displayedFiles: [Episode] {
+        if !isTV { return episodes }
+        guard let primaryEpisode else { return [] }
+        return MediaLibraryPresentation.versions(of: primaryEpisode, in: episodes)
     }
     private var serverFiles: [MediaServerFileDetail] {
         MediaServerVersionSelection.files(serverDetail?.files ?? [], for: primaryEpisode?.url)
@@ -326,10 +333,11 @@ struct NASMediaDetailContent: View {
     }
 
     private var episodesSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let displayed = isServer ? episodes : MediaLibraryPresentation.distinctEpisodes(episodes, preferring: primaryEpisode?.url)
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 sectionHeading(L10n.text("剧集"))
-                Text(L10n.text("{0} 集可播放", [String(episodes.count)])).font(.caption).foregroundStyle(palette.muted)
+                Text(L10n.text("{0} 集可播放", [String(displayed.count)])).font(.caption).foregroundStyle(palette.muted)
                 Spacer()
                 if !appState.playFlags.isEmpty {
                     Menu {
@@ -349,12 +357,12 @@ struct NASMediaDetailContent: View {
             }
             let expanded = expandedSeasons.contains(appState.selectedPlayFlag)
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                ForEach(Array(episodes.prefix(expanded ? episodes.count : 6)), id: \.url) { episode in
+                ForEach(Array(displayed.prefix(expanded ? displayed.count : 6)), id: \.url) { episode in
                     episodeCard(episode)
                 }
             }
-            if episodes.count > 6 {
-                Button(L10n.text(expanded ? "收起剧集" : "显示全部 {0} 集", [String(episodes.count)])) {
+            if displayed.count > 6 {
+                Button(L10n.text(expanded ? "收起剧集" : "显示全部 {0} 集", [String(displayed.count)])) {
                     if expanded { expandedSeasons.remove(appState.selectedPlayFlag) }
                     else { expandedSeasons.insert(appState.selectedPlayFlag) }
                 }.buttonStyle(.plain).foregroundStyle(palette.accent).font(.callout)
@@ -375,7 +383,7 @@ struct NASMediaDetailContent: View {
                 Text(episode.overview ?? record?.localMetadata.plot ?? record?.entry.name ?? episode.name)
                     .font(.caption).foregroundStyle(palette.muted).lineLimit(2)
                     .frame(maxWidth: .infinity, minHeight: 30, alignment: .topLeading)
-                Text(episode.released ?? NASMediaDetailPresentation.fileSummary(record)).font(.caption).foregroundStyle(palette.muted)
+                Text(episode.released ?? fileSummary(record)).font(.caption).foregroundStyle(palette.muted)
             }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
                 .background(palette.foreground.opacity(selected ? 0.08 : 0.035), in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(selected ? palette.accent.opacity(0.7) : palette.foreground.opacity(0.1)))
@@ -384,39 +392,58 @@ struct NASMediaDetailContent: View {
     }
 
     private var filesSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let versions = displayedFiles
+        return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 sectionHeading(L10n.text("文件与版本"))
-                if !isTV { Text(L10n.text("{0} 个文件", [String(episodes.count)])).font(.caption).foregroundStyle(palette.muted) }
+                if !isTV || versions.count > 1 {
+                    Text(L10n.text("{0} 个文件", [String(versions.count)])).font(.caption).foregroundStyle(palette.muted)
+                }
             }
             if episodes.isEmpty {
                 Text(L10n.text(appState.isDetailLoading ? "正在读取播放文件…" : "暂无可播放文件"))
                     .font(.callout).foregroundStyle(palette.muted)
             }
             LazyVStack(spacing: 8) {
-                ForEach(isTV ? primaryEpisode.map { [$0] } ?? [] : episodes, id: \.url) { episode in fileRow(episode) }
+                ForEach(versions, id: \.url) { episode in fileRow(episode, canPlayDirectly: versions.count > 1) }
             }
         }
     }
 
-    private func fileRow(_ episode: Episode) -> some View {
+    private func fileSummary(_ record: MediaRecord?) -> String {
+        let detected = record.flatMap { record in
+            probedDimensions[record.id].flatMap { $0.entry == record.entry ? $0.text : nil }
+        }
+        return NASMediaDetailPresentation.fileSummary(record, dimensions: detected)
+    }
+
+    private func fileRow(_ episode: Episode, canPlayDirectly: Bool) -> some View {
         let record = files.first { $0.id == episode.url }
         let expanded = expandedFiles.contains(episode.url)
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 14) {
-                if !isTV, episodes.count > 1 {
-                    Button { play(episode) } label: {
+                if canPlayDirectly {
+                    Button {
+                        selectedEpisodeURL = episode.url
+                        play(episode)
+                    } label: {
                         Image(systemName: "play.fill").font(.headline).frame(width: 32, height: 32)
-                    }.buttonStyle(.bordered).accessibilityLabel(L10n.text("播放 {0}", [episode.name]))
+                    }.buttonStyle(.bordered).accessibilityLabel(L10n.text("播放 {0}", [record?.entry.name ?? episode.name]))
                 }
                 Button {
-                    if expanded { expandedFiles.remove(episode.url) } else { expandedFiles.insert(episode.url) }
+                    if expanded {
+                        expandedFiles.remove(episode.url)
+                        if inspectedFileID == episode.url { inspectedFileID = nil }
+                    } else {
+                        expandedFiles.insert(episode.url)
+                        inspectedFileID = episode.url
+                    }
                 } label: {
                     HStack(spacing: 14) {
                         VStack(alignment: .leading, spacing: 5) {
                             Text(record?.entry.name ?? episode.name).font(.callout.bold()).lineLimit(2)
                             HStack(spacing: 8) {
-                                Text(NASMediaDetailPresentation.fileSummary(record)).foregroundStyle(palette.muted)
+                                Text(fileSummary(record)).foregroundStyle(palette.muted)
                                 if history?.episodeUrl == episode.url { Text(L10n.text("上次观看")).foregroundStyle(palette.accent) }
                             }.font(.caption)
                               if let record { DolbySourceBadges(formats: DolbySourceFormat.filename(record.entry.name)) }
@@ -442,6 +469,12 @@ struct NASMediaDetailContent: View {
         }
         .padding(14).background(palette.foreground.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.foreground.opacity(0.08), lineWidth: 1))
+        .task(id: expanded && inspectedFileID == episode.url ? record?.entry : nil) {
+            guard expanded, inspectedFileID == episode.url, let record,
+                  probedDimensions[record.id]?.entry != record.entry,
+                  let dimensions = await NASMediaDetailPresentation.probeDimensions(of: record), !Task.isCancelled else { return }
+            probedDimensions[record.id] = (record.entry, dimensions)
+        }
     }
 
     private func castSection(_ cast: [MediaCastMember]) -> some View {

@@ -94,6 +94,52 @@ struct MediaLibraryTests {
         let backup = StorageBackup(mediaCorrections: [correction])
         #expect(try StorageBackupCodec.decode(StorageBackupCodec.encode(backup)).backup.mediaCorrections == [correction])
     }
+
+    @Test func numberedEpisodesRescanByFolderAndKeepVersionsAndCorrections() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let index = MediaIndex(url: folder.appendingPathComponent("index.sqlite"))
+        let library = MediaLibraryConfiguration(serviceID: UUID(), name: "分享", metadataSource: .local)
+        let fixture = LibraryFixture()
+        let scanner = MediaLibraryScanner(index: index)
+        let first = try FileResourceReference(serviceID: library.serviceID, libraryID: library.id, path: "/甲剧/33.mp4")
+        let second = try FileResourceReference(serviceID: library.serviceID, libraryID: library.id, path: "/乙剧/33.mp4")
+        for reference in [first, second] {
+            let old = MediaRecord(reference: reference, entry: .init(path: reference.path, name: "33.mp4", isDirectory: false, size: 100,
+                modifiedAt: Date(timeIntervalSince1970: 1)), groupKey: "movies:33:0",
+                filenameMetadata: .init(title: "33", kind: .movies), onlineMetadata: .init(title: "33", tmdbID: "99"))
+            try await index.upsert(old, scanID: UUID())
+        }
+        try await index.applyCorrection(.init(reference: first, fields: .init(plot: "保留手动简介")))
+        await fixture.set(path: "/", files: ["1917.mkv"], directories: ["甲剧", "乙剧", "剪辑", "录像"])
+        await fixture.set(path: "/甲剧", files: ["33.mp4", "33 [1080p].mp4", "34.mp4", "tvshow.nfo", "poster.png"])
+        await fixture.setData(path: "/甲剧/tvshow.nfo", data: Data("<tvshow><title>甲剧</title></tvshow>".utf8))
+        await fixture.set(path: "/乙剧", files: ["乙剧.S01E32.mp4", "33.mp4"])
+        await fixture.set(path: "/剪辑", files: ["33.mp4"])
+        await fixture.set(path: "/录像", files: ["33.mp4"])
+        await scanner.scan(library, client: fixture)
+
+        let alpha = try #require(try await index.record(reference: first))
+        let beta = try #require(try await index.record(reference: second))
+        #expect(alpha.metadata.showTitle == "甲剧" && beta.metadata.showTitle == "乙剧")
+        #expect(alpha.metadata.episode == 33 && beta.metadata.episode == 33 && alpha.groupKey != beta.groupKey)
+        #expect(alpha.id == first.locator && alpha.metadata.plot == "保留手动简介")
+        #expect(alpha.onlineMetadata.title == nil && beta.onlineMetadata.title == nil)
+        #expect(try await index.group(for: beta).count == 2)
+        let group = try await index.group(for: alpha)
+        let episodes = try #require(MediaLibraryPresentation.vod(record: alpha, group: group, site: .init()).parseFlags().first).episodes
+        #expect(episodes.map(\.number) == [33, 33, 34])
+        let alternate = try #require(episodes.first { $0.url != first.locator && $0.number == 33 })
+        #expect(Set(MediaLibraryPresentation.versions(of: alternate, in: episodes).map(\.url)) == Set([first.locator, alternate.url]))
+        #expect(MediaLibraryPresentation.distinctEpisodes(episodes, preferring: alternate.url).map(\.number) == [33, 34])
+        #expect(MediaLibraryPresentation.distinctEpisodes(episodes, preferring: alternate.url).first?.url == alternate.url)
+        let movies = try await index.records(libraryID: library.id).filter { $0.metadata.kind == .movies }
+        #expect(movies.count == 3 && Set(movies.map(\.groupKey)).count == 3)
+        #expect(movies.contains { $0.metadata.title == "1917" })
+
+        await scanner.scan(library, client: fixture)
+        #expect(try await index.record(reference: first) == alpha)
+    }
     @Test func restoredCatalogClearsOldLocksAndPreservesFileIdentity() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: folder) }
@@ -116,6 +162,59 @@ struct MediaLibraryTests {
         #expect(try await index.record(reference: ref)?.metadata.title == "备份片名")
         try await index.restoreCatalogState(libraries: [], corrections: [])
         #expect(try await index.records(libraryID: library.id).isEmpty)
+    }
+
+    @Test func transferFoldersProvideTitlesAndRefreshOldMatchesOnOrdinaryScan() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let index = MediaIndex(url: directory.appendingPathComponent("index.sqlite"))
+        let library = MediaLibraryConfiguration(serviceID: UUID(), name: "转存", path: "/NetVplayer", metadataSource: .local)
+        let root = library.path
+        let fixtures: [(folder: String, files: [String], title: String, episode: Int?)] = [
+            ("甲剧 - 测试分享__abcdef12", ["2026.S01E01.2160p.mp4"], "甲剧", 1),
+            ("乙剧（臻彩） - 测试分享__bcdef123", ["2026.S01E01.2160p.mp4"], "乙剧", 1),
+            ("乙剧__cdef1234", ["E01__nv_a1b2c3d4e5.mkv"], "乙剧", 1),
+            ("丙剧__def12345", ["01_4K_HDR__nv_abcdef1234.mp4"], "丙剧", 1),
+            ("丁剧__ef123456", ["01 4K.mp4"], "丁剧", 1),
+            ("电影甲（真彩）__f1234567", ["2026.2160p.WEB-DL__nv_0123456789.mkv"], "电影甲", nil),
+            ("电影乙__12345678", ["2026.2160p.WEB-DL__nv_0123456789.mkv"], "电影乙", nil),
+            ("1917 (2019)__23456789", ["1917.2160p__nv_0123456789.mkv"], "1917", nil)
+        ]
+        let fixture = LibraryFixture()
+        await fixture.set(path: root, files: ["01.mp4", "02.mp4"], directories: fixtures.map(\.folder))
+        for sample in fixtures {
+            let parent = root + "/" + sample.folder
+            await fixture.set(path: parent, files: sample.files)
+            let path = parent + "/" + sample.files[0]
+            let reference = try FileResourceReference(serviceID: library.serviceID, libraryID: library.id, path: path)
+            let stale = MediaRecord(reference: reference, entry: .init(path: path, name: sample.files[0], isDirectory: false),
+                groupKey: "", filenameMetadata: .init(title: "2026", kind: .movies),
+                onlineMetadata: .init(title: "旧匹配", poster: "https://example.org/stale.jpg"), sidecarVersion: "legacy")
+            try await index.upsert(stale, scanID: UUID())
+        }
+        let scanner = MediaLibraryScanner(index: index)
+        await scanner.scan(library, client: fixture)
+
+        let records = try await index.records(libraryID: library.id)
+        #expect(records.count == 10)
+        #expect(records.filter { FileServicePath.parent($0.reference.path) == root }.allSatisfy { $0.metadata.kind == .movies })
+        var groups: [String: Set<String>] = [:]
+        for sample in fixtures {
+            let path = root + "/" + sample.folder + "/" + sample.files[0]
+            let item = try #require(records.first { $0.reference.path == path })
+            #expect(item.metadata.title == sample.title && item.metadata.episode == sample.episode)
+            #expect(item.metadata.kind == (sample.episode == nil ? .movies : .television))
+            #expect(item.onlineMetadata.poster == nil)
+            groups[sample.title, default: []].insert(item.groupKey)
+        }
+        #expect(groups["乙剧"]?.count == 1)
+        #expect(Set(groups.values.flatMap { $0 }).count == fixtures.count - 1)
+        let nested = MediaFilenameParser.parse(path: "/NetVplayer/甲剧/Season 2/4K HDR/33.mkv", libraryKind: .mixed,
+            libraryRoot: root)
+        #expect(nested.showTitle == "甲剧" && nested.season == 2 && nested.episode == 33)
+        let concert = MediaFilenameParser.parse(path: "/NetVplayer/演唱会__1234abcd/0 4K__nv_0123456789.mp4", libraryKind: .mixed,
+            libraryRoot: root)
+        #expect(concert.kind == .movies && concert.title == "演唱会" && concert.episode == nil)
     }
     @Test func tenThousandVideosStayPaginated() async throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

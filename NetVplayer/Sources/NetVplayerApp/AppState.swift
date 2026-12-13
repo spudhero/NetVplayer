@@ -3815,7 +3815,11 @@ final class AppState: ObservableObject {
         if current == nil, let seriesID = playerState.currentSpec?.metadata["vod.episodeSeriesID"] {
             return episodeSortOrder.ordered(groups.first(where: { $0.id == seriesID })?.episodes ?? [])
         }
-        return episodeSortOrder.ordered(group?.episodes ?? groups.flatMap(\.episodes))
+        let ordered = episodeSortOrder.ordered(group?.episodes ?? groups.flatMap(\.episodes))
+        if let current, current.number != nil, FileResourceReference(locator: current.url) != nil {
+            return MediaLibraryPresentation.distinctEpisodes(ordered, preferring: current.url)
+        }
+        return ordered
     }
 
     private func playbackLine(for episode: Episode) -> String {

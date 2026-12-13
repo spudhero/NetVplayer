@@ -49,7 +49,7 @@ public actor MediaIndex {
             CREATE TABLE IF NOT EXISTS match_queue(sequence INTEGER PRIMARY KEY AUTOINCREMENT,library TEXT NOT NULL,
               media_id TEXT NOT NULL UNIQUE,rematch INTEGER NOT NULL);
             CREATE INDEX IF NOT EXISTS match_queue_library ON match_queue(library,sequence);
-            CREATE TABLE IF NOT EXISTS media_browse(id TEXT PRIMARY KEY,sort_title TEXT NOT NULL,release_date TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS media_browse(id TEXT PRIMARY KEY,sort_title TEXT NOT NULL,release_date TEXT NOT NULL,has_poster INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS media_facets(media_id TEXT NOT NULL,kind TEXT NOT NULL,facet_key TEXT NOT NULL,label TEXT NOT NULL,
               PRIMARY KEY(media_id,kind,facet_key));
             CREATE INDEX IF NOT EXISTS media_facet_lookup ON media_facets(kind,facet_key,media_id);
@@ -61,8 +61,36 @@ public actor MediaIndex {
             guard sqlite3_exec(connection.handle, schema, nil, nil, nil) == SQLITE_OK else {
                 throw MediaIndexError(message: String(cString: sqlite3_errmsg(connection.handle)))
             }
+            try Self.ensurePosterColumn(connection)
             self.connection = connection; self.openError = nil
         } catch { self.connection = nil; self.openError = error.localizedDescription }
+    }
+    private static func ensurePosterColumn(_ connection: SQLiteConnection) throws {
+        let db = connection.handle
+        func execute(_ sql: String) throws {
+            guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else {
+                throw MediaIndexError(message: String(cString: sqlite3_errmsg(db)))
+            }
+        }
+        try execute("BEGIN IMMEDIATE")
+        do {
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "SELECT 1 FROM pragma_table_info('media_browse') WHERE name='has_poster'",
+                                     -1, &statement, nil) == SQLITE_OK else {
+                throw MediaIndexError(message: String(cString: sqlite3_errmsg(db)))
+            }
+            let column = sqlite3_step(statement)
+            sqlite3_finalize(statement)
+            if column == SQLITE_DONE {
+                try execute("ALTER TABLE media_browse ADD COLUMN has_poster INTEGER NOT NULL DEFAULT 0")
+            } else if column != SQLITE_ROW {
+                throw MediaIndexError(message: String(cString: sqlite3_errmsg(db)))
+            }
+            try execute("COMMIT")
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
     }
     private enum Value { case text(String), blob(Data), number(Double) }
     private func prepare(_ sql: String, _ values: [Value] = []) throws -> OpaquePointer {
@@ -112,6 +140,7 @@ public actor MediaIndex {
     /// Snapshot identities in SQLite, never full payloads in a growing Swift array.
     /// Matching can change titles/grouping; only the immutable media ID is a cursor.
     public func beginRematch(libraryID: UUID, runID: UUID, representativesOnly: Bool = false) throws -> Int {
+        if representativesOnly { try ensureBrowseIndex() }
         try execute("BEGIN IMMEDIATE")
         do {
             try Task.checkCancellation()
@@ -161,7 +190,13 @@ public actor MediaIndex {
         }
         values += [.number(Double(max(1, min(limit, 500)))), .number(Double(max(0, offset)))]
         let order = filter.collection == nil ? "b.sort_title,m.group_id" : "CASE WHEN b.release_date='' THEN '9999' ELSE b.release_date END,b.sort_title,m.group_id"
-        return try query("SELECT m.payload FROM media m JOIN media_browse b ON b.id=m.id WHERE m.id IN (SELECT MIN(id) FROM media WHERE library=? AND available=1\(condition) GROUP BY group_id) ORDER BY \(order) LIMIT ? OFFSET ?", values)
+        return try query("""
+            SELECT m.payload FROM media m JOIN media_browse b ON b.id=m.id WHERE m.id IN (
+                SELECT COALESCE(MIN(CASE WHEN mb.has_poster=1 THEN media.id END),MIN(media.id))
+                FROM media JOIN media_browse mb ON mb.id=media.id
+                WHERE library=? AND available=1\(condition) GROUP BY group_id
+            ) ORDER BY \(order) LIMIT ? OFFSET ?
+            """, values)
     }
     public func facets(libraryID: UUID) throws -> MediaLibraryFacets {
         try ensureBrowseIndex()
@@ -241,7 +276,7 @@ public actor MediaIndex {
         let version = step == SQLITE_ROW ? sqlite3_column_text(statement, 0).map { String(cString: $0) } : nil
         sqlite3_finalize(statement)
         guard step == SQLITE_ROW || step == SQLITE_DONE else { throw failure() }
-        if version == "3" { browseIndexReady = true; return }
+        if version == "5" { browseIndexReady = true; return }
         try execute("BEGIN IMMEDIATE")
         do {
             for var record in try query("SELECT payload FROM media") {
@@ -249,7 +284,7 @@ public actor MediaIndex {
                 try execute("UPDATE media SET payload=?,group_id=? WHERE id=?", [.blob(try JSONEncoder().encode(record)), .text(record.groupKey), .text(record.id)])
                 try updateBrowseFields(record)
             }
-            try execute("INSERT INTO media_index_meta(key,value) VALUES('browse_version','3') ON CONFLICT(key) DO UPDATE SET value='3'")
+            try execute("INSERT INTO media_index_meta(key,value) VALUES('browse_version','5') ON CONFLICT(key) DO UPDATE SET value='5'")
             try execute("COMMIT"); browseIndexReady = true
         } catch { try? execute("ROLLBACK"); throw error }
     }
@@ -257,8 +292,11 @@ public actor MediaIndex {
         let metadata = record.metadata
         let title = metadata.kind == .television ? metadata.showTitle ?? metadata.title ?? record.entry.name : metadata.title ?? record.entry.name
         let date = metadata.releaseDate ?? metadata.year.map { String(format: "%04d-01-01", $0) } ?? ""
-        try execute("INSERT INTO media_browse(id,sort_title,release_date) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET sort_title=excluded.sort_title,release_date=excluded.release_date",
-                    [.text(record.id), .text(MediaLibraryIdentity.normalized(title)), .text(date)])
+        let hasPoster = metadata.poster?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        try execute("""
+            INSERT INTO media_browse(id,sort_title,release_date,has_poster) VALUES(?,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET sort_title=excluded.sort_title,release_date=excluded.release_date,has_poster=excluded.has_poster
+            """, [.text(record.id), .text(MediaLibraryIdentity.normalized(title)), .text(date), .number(hasPoster ? 1 : 0)])
         // The transaction already read the current payload for CAS/correction preservation.
         // Scalar changes do not require deleting/reinserting unchanged actor/director/collection rows.
         if let old = previous?.metadata, old.kind == metadata.kind, old.collection == metadata.collection,
@@ -427,7 +465,9 @@ public actor MediaIndex {
             // Metadata reads can suspend while a user edits the same item.
             let current = try query("SELECT payload FROM media WHERE id=?", [.text(record.id)]).first
             if let current {
-                updated.correction = current.correction; updated.onlineMetadata = current.onlineMetadata
+                updated.correction = current.correction
+                // A new title or episode inference needs a fresh lookup.
+                updated.onlineMetadata = updated.filenameMatchChanged(from: current) ? .init() : current.onlineMetadata
             }
             try writeRecord(updated, scanID: runID, previous: browseIndexReady ? current : nil)
             if queueForMatching {

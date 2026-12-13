@@ -390,7 +390,12 @@ public actor MetadataMatcher {
                 measurement.mark(\.matchStartedSeconds)
                 var record = snapshot
                 let forceRematch = work?.rematch ?? rematch
-                if forceRematch { record.filenameMetadata = MediaFilenameParser.parse(path: record.reference.path, libraryKind: library.kind) }
+                if forceRematch {
+                    record.filenameMetadata = MediaFilenameParser.parse(path: record.reference.path, libraryKind: library.kind,
+                        numberedEpisodes: record.numberedSeriesFolder != nil || snapshot.filenameMetadata.episode != nil,
+                        rootTitle: library.name, libraryRoot: library.path)
+                    if record.filenameMatchChanged(from: snapshot) { record.onlineMetadata = .init() }
+                }
                 let alreadyMatched = !forceRematch && record.metadataSource == library.metadataSource && record.onlineMetadata.title != nil
                 if alreadyMatched { measurement.increment(\.cacheHits) }
                 else if library.metadataSource == .local {

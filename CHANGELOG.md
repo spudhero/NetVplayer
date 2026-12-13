@@ -6,6 +6,12 @@ This file records user-visible release and fix history. For installation require
 
 ## 中文
 
+### [2.0.10](https://github.com/spudhero/NetVplayer/releases/tag/2.0.10)（2026-12-13）
+
+构建 **61**。见[发布说明](docs/releases/2.0.10.md)。
+
+- 修复夸克、阿里云盘等媒体库将不同作品的同名分集合并的问题。扫描结合目录剧名与文件名中的季集，识别 `33.mp4`、`2026.S01E01.mp4` 等文件及转存副本，并优先显示同组已有的海报。可在同集的“文件与版本”中查看清晰度，或展开查看实际画面尺寸。 [#19](https://github.com/spudhero/NetVplayer/issues/19)
+
 ### [2.0.9](https://github.com/spudhero/NetVplayer/releases/tag/2.0.9)（2026-11-27）
 
 构建 **60**。增加 ByteVC2 MP4 原生解码，改善点播意外中断恢复，以及 Android 原版的媒体服务启动和字幕分集匹配。见[发布说明](docs/releases/2.0.9.md)。
@@ -298,6 +304,12 @@ This file records user-visible release and fix history. For installation require
 更早版本及安装资产见 [GitHub Releases](https://github.com/spudhero/NetVplayer/releases)。
 
 ## English
+
+### [2.0.10](https://github.com/spudhero/NetVplayer/releases/tag/2.0.10) (2026-12-13)
+
+Build **61**. See [release notes](docs/releases/2.0.10.md).
+
+- Keep episodes of different shows separate when their filenames match. Use folder titles with episode filenames such as `33.mp4` and `2026.S01E01.mp4`, including transferred copies. Library cards prefer records with posters, and Files & Versions shows quality labels or measured dimensions. [#19](https://github.com/spudhero/NetVplayer/issues/19)
 
 ### [2.0.9](https://github.com/spudhero/NetVplayer/releases/tag/2.0.9) (2026-11-27)
 
